@@ -1,12 +1,14 @@
 #!/usr/bin/env python3
 """Build, stress, export real native results. Each measurement uses a new process."""
-import argparse,json,subprocess,platform,datetime,pathlib,statistics,os
+import argparse,json,subprocess,platform,datetime,pathlib,statistics,os,shutil
 ROOT=pathlib.Path(__file__).resolve().parent.parent
 os.chdir(ROOT)
 p=argparse.ArgumentParser();p.add_argument('--sanitize',choices=['address','thread']);p.add_argument('--export',default='public/native-results.json');p.add_argument('--quick',action='store_true');args=p.parse_args()
+cxx=os.environ.get('CXX')or shutil.which('clang++')or shutil.which('g++')
+if not cxx:raise SystemExit('no C++20 compiler found (set CXX)')
 flags=['-std=c++20','-O2','-pthread','-Wall','-Wextra','-Werror']
 if args.sanitize:flags=['-std=c++20','-O1','-g','-pthread','-fsanitize='+args.sanitize+(',undefined' if args.sanitize=='address' else ''),'-fno-omit-frame-pointer']
-for file in ['test','runner','scheduler-test','scheduler-runner']:subprocess.run(['clang++',*flags,'native/'+file+'.cpp','-o','native/'+file],check=True)
+for file in ['test','runner','scheduler-test','scheduler-runner','burst-runner']:subprocess.run([cxx,*flags,'native/'+file+'.cpp','-o','native/'+file],check=True)
 subprocess.run(['python3','native/test-cli.py','native/runner'],check=True)
 subprocess.run(['native/test'],check=True)
 subprocess.run(['native/scheduler-test'],check=True)
@@ -41,6 +43,23 @@ for shape in ['independent','tree','layered']:
   'medianP99ReadyToClaimUs':statistics.median(x['p99ReadyToClaimUs'] for x in samples),
   'medianCpuSeconds':statistics.median(x['cpuSeconds'] for x in samples),
   'medianPeakRssBytes':statistics.median(x['peakRssBytes'] for x in samples)})
-report={'schemaVersion':2,'generatedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'environment':{'platform':platform.platform(),'machine':platform.machine(),'logicalCpus':os.cpu_count(),'compiler':subprocess.check_output(['clang++','--version'],text=True).strip(),'flags':flags},'measurement':'Fresh process per sample; startup excluded; timing includes queue operations, deterministic payload, per-worker completion append and shared completion counter, thread join. RSS is whole process high-water including exact-once verification and reserved result buffers; not queue-only memory. Owner publishes in bursts and helps consume. Warmup process discarded; no CPU pinning.','reclamation':'Fixed atomic ring storage alive until all threads join. Hazard pointers and epoch reclamation are NOT implemented. ABA slot-token fixture is independent of task completion.','aba':aba,'stress':stress,'benchmarks':rows,'scheduler':{'measurement':'Static DAG, bounded accepted in-flight tasks, four concurrent producers, per-worker owner deque and thieves. Queue latency runs from ready to claim. CPU is process user+system delta; RSS is whole-process high water. Each sample checks every completed result against serial topological reference; startup includes worker creation. No CPU pinning.','detail':scheduler_detail,'benchmarks':scheduler_rows}}
+def burst_call(*argv):
+ r=subprocess.run(['native/burst-runner',*map(str,argv)],text=True,capture_output=True,timeout=40)
+ if r.returncode:raise RuntimeError(r.stdout+r.stderr)
+ return json.loads(r.stdout)
+burst_rows=[]
+for mode in ['steady','burst','burst-expand']:
+ n=4096 if args.quick else 65536
+ workload=(mode,n,4,128,4,64)
+ burst_call(*workload)
+ samples=[burst_call(*workload) for _ in range(3 if args.quick else 5)]
+ if mode=='burst-expand'and any(s['finalCapacity']<=s['initialCapacity'] for s in samples):raise RuntimeError('burst-expand did not expand')
+ if mode!='burst-expand'and any(s['expansions'] for s in samples):raise RuntimeError(mode+' must not expand')
+ burst_rows.append({'mode':mode,'tasks':n,'workers':4,'initialCapacity':128,'producers':4,'work':64,'samples':samples,
+  'medianTasksPerSecond':statistics.median(x['tasksPerSecond'] for x in samples),
+  'medianP99SubmitUs':statistics.median(x['p99SubmitUs'] for x in samples),
+  'medianCpuSeconds':statistics.median(x['cpuSeconds'] for x in samples),
+  'medianPeakRssBytes':statistics.median(x['peakRssBytes'] for x in samples)})
+report={'schemaVersion':3,'generatedAt':datetime.datetime.now(datetime.timezone.utc).isoformat(),'environment':{'platform':platform.platform(),'machine':platform.machine(),'logicalCpus':os.cpu_count(),'compiler':subprocess.check_output([cxx,'--version'],text=True).strip(),'flags':flags},'measurement':'Fresh process per sample; startup excluded; timing includes queue operations, deterministic payload, per-worker completion append and shared completion counter, thread join. RSS is whole process high-water including exact-once verification and reserved result buffers; not queue-only memory. Owner publishes in bursts and helps consume. Warmup process discarded; no CPU pinning.','reclamation':'Ring storage retired by owner-side growth stays allocated until all threads join and the deque is destroyed. Hazard pointers and epoch reclamation are NOT implemented. ABA slot-token fixture is independent of task completion.','aba':aba,'stress':stress,'benchmarks':rows,'scheduler':{'measurement':'Static DAG, bounded accepted in-flight tasks, four concurrent producers, per-worker owner deque and thieves. Queue latency runs from ready to claim. CPU is process user+system delta; RSS is whole-process high water. Each sample checks every completed result against serial topological reference; startup includes worker creation. No CPU pinning.','detail':scheduler_detail,'benchmarks':scheduler_rows},'burst':{'measurement':'Same independent-task workload submitted three ways: steady credit-paced flow held below half of the initial 128-slot capacity, one concentrated burst against the fixed capacity with busy retry, and one burst where producers double the admission capacity on backpressure up to the task count. Submission latency is caller-side first-attempt-to-accepted per task; steady-mode pacing waits before the first attempt and is excluded. A monitor thread samples in-flight every 200 us. Expansion grows each worker deque lazily on the owner thread; retired rings are reclaimed at join. RSS is whole-process high water. Fresh process per sample; no CPU pinning.','scenarios':burst_rows}}
 pathlib.Path(args.export).parent.mkdir(parents=True,exist_ok=True);pathlib.Path(args.export).write_text(json.dumps(report,indent=2)+'\n')
-print(f'PASS {len(stress)} queue stress cases; {len(rows)} queue benchmarks; {len(scheduler_detail)} scheduler detail cases; {len(scheduler_rows)} scheduler benchmarks; export {args.export}')
+print(f'PASS {len(stress)} queue stress cases; {len(rows)} queue benchmarks; {len(scheduler_detail)} scheduler detail cases; {len(scheduler_rows)} scheduler benchmarks; {len(burst_rows)} burst scenarios; export {args.export}')

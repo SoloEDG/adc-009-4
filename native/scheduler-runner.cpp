@@ -42,7 +42,8 @@ int main(int argc,char**argv){try{
    }
   }
  });
- for(auto& t:producers)t.join();scheduler.close();scheduler.join();
+ for(auto& t:producers)t.join();
+ scheduler.close();scheduler.join();
  auto wall=std::chrono::duration<double>(Clock::now()-start).count();getrusage(RUSAGE_SELF,&after);
  auto results=scheduler.results();int completed=0,cancelled=0,rejected=0,mismatches=0;
  std::vector<uint64_t> waits;waits.reserve(n);uint64_t checksum=0,expected=0;
@@ -55,12 +56,17 @@ int main(int argc,char**argv){try{
  }
  std::sort(waits.begin(),waits.end());double p99=waits.empty()?0:waits[std::min(waits.size()-1,waits.size()*99/100)]/1000.0;
  bool exact=!timedOut&&completed+cancelled+rejected==n&&mismatches==0&&checksum==expected;
+ #ifdef __APPLE__
+ auto rss=after.ru_maxrss;
+ #else
+ auto rss=after.ru_maxrss*1024;
+ #endif
  std::cout<<"{\"shape\":\""<<shape<<"\",\"tasks\":"<<n<<",\"workers\":"<<workerCount
   <<",\"capacity\":"<<capacity<<",\"producers\":"<<producerCount<<",\"shortWork\":"<<shortWork
   <<",\"longWork\":"<<longWork<<",\"cancelMod\":"<<cancelMod<<",\"seed\":"<<seed
   <<",\"wallSeconds\":"<<wall<<",\"cpuSeconds\":"<<(cpuSeconds(after)-cpuSeconds(before))
   <<",\"tasksPerSecond\":"<<(completed/wall)<<",\"p99ReadyToClaimUs\":"<<p99
-  <<",\"peakRssBytes\":"<<after.ru_maxrss<<",\"completed\":"<<completed<<",\"cancelled\":"<<cancelled
+  <<",\"peakRssBytes\":"<<rss<<",\"completed\":"<<completed<<",\"cancelled\":"<<cancelled
   <<",\"rejected\":"<<rejected<<",\"mismatches\":"<<mismatches<<",\"steals\":"<<scheduler.stealCount()
   <<",\"checksum\":\""<<checksum<<"\",\"expectedChecksum\":\""<<expected<<"\",\"exactOnce\":"<<(exact?"true":"false")
   <<",\"completedByWorker\":[";

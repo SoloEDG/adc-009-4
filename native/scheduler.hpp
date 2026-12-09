@@ -1,6 +1,7 @@
 #pragma once
 #include "queue.hpp"
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -38,7 +39,7 @@ class TaskScheduler {
  using Clock=std::chrono::steady_clock;
  struct Entry {TaskResult result;int remaining=0;Clock::time_point readyAt{};};
  const std::vector<TaskSpec> specs;
- const size_t limit;
+ size_t limit; // admission capacity; grows monotonically via expand(), never shrinks
  std::vector<std::vector<int>> successors;
  std::vector<Entry> entries;
  std::vector<std::unique_ptr<WorkDeque>> local;
@@ -47,7 +48,8 @@ class TaskScheduler {
  std::deque<int> ingress;
  mutable std::mutex mutex;
  std::condition_variable cv;
- size_t active=0,readyPhysical=0,running=0,steals=0;
+ size_t active=0,readyPhysical=0,running=0,steals=0,expansionCount=0;
+ std::atomic<size_t> desiredRing; // per-worker deque capacity target published by expand()
  bool started=false,closed=false;
 
  void cancelTreeLocked(int root){
@@ -78,6 +80,9 @@ class TaskScheduler {
  }
  void work(size_t worker){
   for(;;){
+   // Owner-side lazy growth: only this worker grows its own deque, so the
+   // single-owner rule of WorkDeque is preserved. Retired rings stay alive.
+   if(size_t want=desiredRing.load();local[worker]->capacity()<want)local[worker]->grow(want);
    int id=-1;bool stolen=false;
    if(!takeLocal(worker,id,stolen)){
     std::unique_lock lock(mutex);
@@ -130,7 +135,7 @@ class TaskScheduler {
  }
 public:
  TaskScheduler(std::vector<TaskSpec> input,size_t workerCount,size_t capacity)
-  :specs(std::move(input)),limit(capacity),successors(specs.size()),entries(specs.size()),completedByWorker(workerCount){
+  :specs(std::move(input)),limit(capacity),successors(specs.size()),entries(specs.size()),completedByWorker(workerCount),desiredRing(capacity){
   if(!workerCount||!capacity||capacity>1000000)throw std::invalid_argument("workers/capacity");
   for(size_t id=0;id<specs.size();++id){
    auto parents=specs[id].parents;
@@ -164,6 +169,28 @@ public:
   else e.result.state=TaskState::blocked;
   return SubmitResult::accepted;
  }
+ // Grows the admission capacity. Monotonic: returns false without effect when
+ // newLimit is not larger than the current capacity or the scheduler is
+ // closed. Admitted tasks keep flowing through the expansion; each worker
+ // grows its own deque lazily, so expansion never invalidates storage that a
+ // claim or completion is reading. Racing close() is safe: whichever takes the
+ // mutex first decides, and admitted tasks still drain to a terminal state.
+ bool expand(size_t newLimit){
+  if(!newLimit||newLimit>1000000)throw std::invalid_argument("capacity");
+  std::lock_guard lock(mutex);
+  if(closed||newLimit<=limit)return false;
+  limit=newLimit;desiredRing.store(newLimit);++expansionCount;cv.notify_all();
+  return true;
+ }
+ // Point-in-time admission boundary: callers compare their own
+ // not-yet-accepted submissions against inFlight/capacity to decide whether to
+ // retry, pace, or expand. SubmitResult already separates accepted (admitted)
+ // from backpressure/dependencyPending (not admitted).
+ struct Snapshot{size_t capacity=0,inFlight=0,ready=0,running=0,expansions=0;bool closed=false;};
+ Snapshot stats()const{
+  std::lock_guard lock(mutex);
+  Snapshot s;s.capacity=limit;s.inFlight=active;s.ready=readyPhysical;s.running=running;s.expansions=expansionCount;s.closed=closed;return s;
+ }
  void cancel(int id){
   std::lock_guard lock(mutex);
   if(id<0||size_t(id)>=specs.size())throw std::out_of_range("task id");
@@ -171,7 +198,8 @@ public:
  }
  void close(){
   std::lock_guard lock(mutex);
-  if(closed)return;closed=true;
+  if(closed)return;
+  closed=true;
   for(size_t i=0;i<entries.size();++i)if(entries[i].result.state==TaskState::pending){
    entries[i].result.state=TaskState::rejected;
    for(int child:successors[i])cancelTreeLocked(child);
@@ -181,7 +209,8 @@ public:
  void join(){close();for(auto& t:workers)if(t.joinable())t.join();}
  std::vector<TaskResult> results()const{
   std::lock_guard lock(mutex);std::vector<TaskResult> out;out.reserve(entries.size());
-  for(auto& e:entries)out.push_back(e.result);return out;
+  for(auto& e:entries)out.push_back(e.result);
+  return out;
  }
  std::vector<size_t> workerCounts()const{std::lock_guard lock(mutex);return completedByWorker;}
  size_t stealCount()const{std::lock_guard lock(mutex);return steals;}
